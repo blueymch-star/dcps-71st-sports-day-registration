@@ -364,9 +364,8 @@
                   id="relay-video"
                   src="大庄國小_薪傳接力宣傳片_wu_1080p.mp4" 
                   controls 
-                  muted
                   playsinline 
-                  preload="metadata"
+                  preload="none"
                   class="w-full max-h-[300px] sm:max-h-[360px] object-contain mx-auto"
                   title="庄情薪傳大隊接力賽宣傳片">
                   您的瀏覽器不支援影片播放。
@@ -439,9 +438,8 @@
                   id="family-game-video"
                   src="film_720p_phone.mp4" 
                   controls 
-                  muted
                   playsinline 
-                  preload="metadata"
+                  preload="none"
                   class="w-full max-h-[300px] sm:max-h-[360px] object-contain mx-auto"
                   title="圈力衝刺 親子趣味競賽宣傳影片">
                   您的瀏覽器不支援影片播放。
@@ -514,9 +512,8 @@
                   id="volunteer-video"
                   src="校慶志工招募_16_9橫式大螢幕版_1080p.mp4" 
                   controls 
-                  muted
                   playsinline 
-                  preload="metadata"
+                  preload="none"
                   class="w-full max-h-[300px] sm:max-h-[360px] object-contain mx-auto"
                   title="校慶熱血志工招募宣傳片">
                   您的瀏覽器不支援影片播放。
@@ -547,7 +544,7 @@
 
         <!-- 4. Dynamic Island Card (奔馳榮耀島・3D浮島與五力試煉) -->
         <div class="relative w-full rounded-2xl overflow-hidden shadow-xl bg-gradient-to-br from-[#0c1433] via-[#1a237e] to-[#4a148c] text-white transition-all hover:shadow-2xl border border-white/10 group">
-          <div class="absolute inset-0 bg-cover bg-center opacity-35 mix-blend-overlay group-hover:scale-105 transition-transform duration-700" style="background-image: url('assets/dynamic-island-bg.jpg');"></div>
+          <div class="absolute inset-0 bg-cover bg-center opacity-35 mix-blend-overlay group-hover:scale-105 transition-transform duration-700" style="background-image: url('assets/dynamic-island-bg.webp');"></div>
           <div class="absolute inset-0 bg-gradient-to-t from-[#090d1a]/95 via-[#0e1738]/65 to-transparent pointer-events-none"></div>
           
           <div class="relative z-10 p-5 flex flex-col gap-4">
@@ -1318,125 +1315,9 @@
 
     // ---------- Initialization ----------
     
-    // ---------- 影片滑過 5 秒自動靜音預覽機制 ----------
+    // ---------- 影片滑過 5 秒自動靜音預覽機制（已停用以節省頻寬，改為點擊播放才下載） ----------
     function initAutoPreviewVideos() {
-      const videoConfigs = [
-        { id: 'relay-video', key: 'relay' },
-        { id: 'family-game-video', key: 'family' },
-        { id: 'volunteer-video', key: 'volunteer' }
-      ];
-
-      videoConfigs.forEach(({ id, key }) => {
-        const video = document.getElementById(id);
-        if (!video) return;
-
-        const parentCard = video.closest('.group') || video.closest('[data-auto-preview]');
-        const previewBadge = document.getElementById(`preview-badge-${key}`);
-        const unmuteBtn = document.getElementById(`unmute-btn-${key}`);
-
-        let isPreviewing = false;
-        let hasUserInteracted = false;
-        let previewTimer = null;
-
-        video.addEventListener('play', () => {
-          if (!video.muted) {
-            hasUserInteracted = true;
-            hidePreviewUI();
-          }
-        });
-
-        video.addEventListener('volumechange', () => {
-          if (!video.muted) {
-            hasUserInteracted = true;
-            hidePreviewUI();
-          }
-        });
-
-        function showPreviewUI() {
-          if (previewBadge) {
-            previewBadge.classList.remove('hidden');
-            previewBadge.classList.add('inline-flex');
-          }
-          if (unmuteBtn) {
-            unmuteBtn.classList.remove('hidden');
-          }
-        }
-
-        function hidePreviewUI() {
-          if (previewBadge) {
-            previewBadge.classList.add('hidden');
-            previewBadge.classList.remove('inline-flex');
-          }
-          if (unmuteBtn) {
-            unmuteBtn.classList.add('hidden');
-          }
-        }
-
-        function start5sPreview() {
-          if (hasUserInteracted) return;
-          if (!video.paused && !video.muted) return;
-
-          video.muted = true;
-          isPreviewing = true;
-          showPreviewUI();
-
-          const playPromise = video.play();
-          if (playPromise !== undefined) {
-            playPromise.then(() => {
-              clearTimeout(previewTimer);
-              previewTimer = setTimeout(() => {
-                if (isPreviewing && !hasUserInteracted) {
-                  video.pause();
-                  isPreviewing = false;
-                  if (previewBadge) {
-                    previewBadge.innerHTML = '<span>預覽完畢・點擊看全片</span>';
-                  }
-                }
-              }, 5000);
-            }).catch(() => {
-              // Browser policy fallback
-            });
-          }
-        }
-
-        function stopPreview() {
-          if (hasUserInteracted) return;
-          clearTimeout(previewTimer);
-          if (isPreviewing) {
-            video.pause();
-            video.currentTime = 0;
-            isPreviewing = false;
-            hidePreviewUI();
-          }
-        }
-
-        // 電腦端滑鼠滑過 (Hover)
-        if (parentCard) {
-          parentCard.addEventListener('mouseenter', () => {
-            start5sPreview();
-          });
-          parentCard.addEventListener('mouseleave', () => {
-            stopPreview();
-          });
-        }
-
-        // 手機端視窗滾動進入 (Scroll Intersection)
-        if ('IntersectionObserver' in window) {
-          let hasMobileTriggered = false;
-          const observer = new IntersectionObserver((entries) => {
-            entries.forEach(entry => {
-              if (entry.isIntersecting && !hasMobileTriggered && !hasUserInteracted) {
-                hasMobileTriggered = true;
-                start5sPreview();
-              } else if (!entry.isIntersecting && isPreviewing) {
-                stopPreview();
-              }
-            });
-          }, { threshold: 0.45 });
-
-          observer.observe(parentCard || video);
-        }
-      });
+      // Disabled scroll/hover 5-second auto-play preview so videos only download and play on user click.
     }
 
     // 點擊「開啟聲音」立即切換全片有聲播放
