@@ -1,8 +1,8 @@
 # 專案進度交接與狀態筆記 (Handoff)
 
 **專案名稱**：第 71 屆大庄校慶運動會線上報名入口系統  
-**記錄時間**：2026-11-06 13:08 (收工存檔)  
-**目前狀態**：全系統核心功能、後台管理、Google Sheets 雲端資料庫雙向串接、取消報名移轉封存與候補釋出、個資遮罩防護與電話號碼保全、**GitHub 儲存庫建立與 GitHub Pages 上線**、**Vercel 正式生產環境上線（正式網址已配置完成）**、**手機端體驗全面最佳化**、**Google 試算表雲端即時推播與首頁跑馬燈動態連動上線**。
+**記錄時間**：2026-12-03 10:40 (收工存檔)  
+**目前狀態**：全系統核心功能、後台管理、Google Sheets 雲端資料庫雙向串接、71 校慶動態島正式開放與內容同步、報名截止延長至 12/4 中午 12:00、**Vercel Outgoing 流量大幅瘦身（-91.6%）與長期快取全面上線**。
 
 ---
 
@@ -17,7 +17,29 @@
 
 ---
 
-## 📌 本次工作完成重點 (2026-11-28)
+## 📌 本次工作完成重點 (2026-12-03)
+
+1. **Vercel Outgoing（Fast Data Transfer）全面流量瘦身（總體積 166.13 MB ➔ 13.93 MB，-91.6%）**：
+   - **長期瀏覽器快取（`vercel.json`）**：為 `.png/.jpg/.jpeg/.webp/.gif/.svg/.mp3/.ogg/.wav/.glb/.woff2/.mp4/.webm` 加入 `Cache-Control: public, max-age=31536000, immutable`（保留原有資安標頭）。
+   - **方案 A：首頁 3 支 MP4 壓縮與按需播放（`index.html`）**：
+     - `film_720p_phone.mp4`（14.08 MB ➔ **2.67 MB**）、`大庄國小_薪傳接力宣傳片_wu_1080p.mp4`（73.33 MB ➔ **3.33 MB**）、`校慶志工招募_16_9橫式大螢幕版_1080p.mp4`（67.13 MB ➔ **3.21 MB**），採 2-pass H.264 ＋ `-movflags +faststart`。
+     - `<video>` 改為 `preload="none"` 並關閉滑過自動預覽，改為「點播放才下載」；另從影片擷取 `assets/poster-relay.webp`（31.5 KB）、`assets/poster-family.webp`（74.9 KB）、`assets/poster-volunteer.webp`（28.7 KB）作為首幀封面，解決 `preload="none"` 黑底問題。
+   - **方案 B：大圖與大 GIF 轉 WebP**：
+     - `assets/dynamic-island-bg.jpg`（304.6 KB）➔ `assets/dynamic-island-bg.webp`（80.8 KB），更新 `index.html` 與 `dynamic-island.html`。
+     - `8bit/hd2d-rpg/sprites/` 內 11 支 >300 KB 大 GIF 轉為動畫 WebP（7.09 MB ➔ 3.25 MB）。
+   - **方案 C：拆離 `8bit/hd2d-rpg/71_hd_2d.html` 內嵌 Base64 圖檔**：
+     - 抽離全部 7 個內嵌 `data:image/` 為外部 `.webp`（共 1.27 MB），HTML 本體從 **4.20 MB 降至 127.06 KB（-97.05%）**。
+   - **圖片懶載入與輪詢檢查**：非首屏 `<img>` 補齊 `loading="lazy"`；確認全站 6 處 `setInterval` 皆為純本地計時／動畫，無高頻後端輪詢。
+   - **原始備份**：所有原版大 MP4 與大圖備份於本機 `scratch/video_backups/` 與 `scratch/img_backups/`（不進 Git）。
+
+2. **近期功能與期限更新（2026-11-16 ~ 2026-11-28）**：
+   - **報名截止延長至 12/4（五）中午 12:00**：同步更新 `index.html`、`relay.html`、`family-games.html` 並於試算表「大會公告」發布延長快訊。
+   - **71 校慶動態島正式開放**：解除暫不開放彈窗並同步 `https://dcps-sports-71-island.vercel.app/` 真實內容（7 座五力賽場島、22 座 3D 地標、32 項程序、24 件裝備、7 位傳奇島主、96 強英雄榜）。
+   - **表單與通知完善**：補齊志工報名確認信與管理者副本（`GAS_Backend_Code.gs` `@4` 上線）、親子趣味賽編修年級班級、薪傳接力編修性別/年次/畢業年度與依組別顯示報名數。
+
+---
+
+## 📌 前次工作完成重點 (2026-11-28)
 
 1. **首頁新增「71 校慶短影音精選」直式 Shorts 輪播牆 (`index.html`)**：
    - 置於「賽事核心專區」上方，收錄 6 支 YouTube Shorts 直式宣傳片（50 公尺搞笑迷航賽、精采絕倫大會舞、熱血期待大隊接力、庄情薪傳接力賽、大隊接力大作戰、趣味競賽大挑戰）。
