@@ -103,7 +103,7 @@
             <div class="flex items-center gap-3">
               <div class="relative shrink-0">
                 ${this.user.pictureUrl 
-                  ? `<img src="${this.user.pictureUrl}" alt="LINE Avatar" class="w-10 h-10 rounded-full border-2 border-emerald-500 object-cover shadow"/>` 
+                  ? `<img src="${this.user.pictureUrl}" loading="lazy" alt="LINE Avatar" class="w-10 h-10 rounded-full border-2 border-emerald-500 object-cover shadow"/>` 
                   : `<div class="w-10 h-10 rounded-full bg-[#06C755] flex items-center justify-center text-white font-bold text-sm shadow">LINE</div>`}
                 <span class="absolute -bottom-0.5 -right-0.5 w-3.5 h-3.5 bg-emerald-500 border-2 border-white rounded-full"></span>
               </div>
