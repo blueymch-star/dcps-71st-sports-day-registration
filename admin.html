@@ -346,15 +346,43 @@
 
   <!-- ==================== LOGIC ==================== -->
   <script>
-    const STORAGE_KEY_ADMIN_PASS_HASH = 'dachuang_71_admin_pass_hash';
-    // 預設密碼 183618 之 SHA-256 雜湊值 (防原始碼洩露)
-    const DEFAULT_ADMIN_HASH = 'aaaa9a15028622a950bf7fb80cd1ce6230183b6ce0e05013e9b1ce6723b6a935';
     const AUTH_SESSION_KEY = 'dachuang_71_admin_auth';
-    const STORAGE_KEY_REGISTRATIONS = 'dachuang_71_registrations';
+    const AUTH_HASH_SESSION_KEY = 'dachuang_71_admin_pass_session_hash';
     const GAS_URL = 'https://script.google.com/macros/s/AKfycbyGQ7p0Miioq7GMv_klUgy8kFaiNHoG9L0PvnHsnRzlOC3Eijwi5Ow5jsaT-3AEU0zh/exec';
 
     let currentTab = 'family'; // default active tab: family or relay
     let cloudData = { family: [], relay: [], volunteer: [] };
+    // 全校名冊僅存於記憶體，不寫入 localStorage，避免共用電腦殘留個資
+    let adminRegistrations = [];
+
+    function getAdminPassHash() {
+      return sessionStorage.getItem(AUTH_HASH_SESSION_KEY) || '';
+    }
+
+    async function postGasAdmin(payload) {
+      const resp = await fetch(GAS_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(Object.assign({}, payload, { adminPassHash: getAdminPassHash() }))
+      });
+      if (!resp.ok) {
+        throw new Error('HTTP ' + resp.status);
+      }
+      const res = await resp.json();
+      if (res && (res.code === 'UNAUTHORIZED' || res.code === 'AUTH_NOT_CONFIGURED')) {
+        sessionStorage.removeItem(AUTH_SESSION_KEY);
+        sessionStorage.removeItem(AUTH_HASH_SESSION_KEY);
+        adminRegistrations = [];
+        document.getElementById('auth-gate-modal').classList.remove('hidden');
+        const err = document.getElementById('gate-error-msg');
+        if (err) {
+          err.querySelector('span:last-child').textContent = res.message || '管理員驗證已失效，請重新登入！';
+          err.classList.remove('hidden');
+        }
+        throw new Error(res.message || '管理員未授權');
+      }
+      return res;
+    }
 
     async function hashAdminPassword(str) {
       const utf8 = new TextEncoder().encode(str);
@@ -372,9 +400,9 @@
       return str;
     }
 
-    // 1. Password Verification (本地雜湊驗證，不存明文)
+    // 1. Password Verification (後端 GAS 驗證，前端不存放任何密碼或預設雜湊)
     function checkAuth() {
-      const isAuthed = sessionStorage.getItem(AUTH_SESSION_KEY) === 'true';
+      const isAuthed = sessionStorage.getItem(AUTH_SESSION_KEY) === 'true' && !!getAdminPassHash();
       const modal = document.getElementById('auth-gate-modal');
       if (isAuthed) {
         modal.classList.add('hidden');
@@ -391,22 +419,35 @@
       const val = input.value.trim();
       if (!val) return;
 
-      const inputHash = await hashAdminPassword(val);
-      const targetHash = localStorage.getItem(STORAGE_KEY_ADMIN_PASS_HASH) || DEFAULT_ADMIN_HASH;
-
-      if (inputHash === targetHash) {
-        sessionStorage.setItem(AUTH_SESSION_KEY, 'true');
-        err.classList.add('hidden');
-        document.getElementById('auth-gate-modal').classList.add('hidden');
-        initDashboard();
-      } else {
+      err.classList.add('hidden');
+      try {
+        const inputHash = await hashAdminPassword(val);
+        const resp = await fetch(GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'verifyAdmin', adminPassHash: inputHash })
+        });
+        const res = await resp.json();
+        if (res && res.result === 'success') {
+          sessionStorage.setItem(AUTH_SESSION_KEY, 'true');
+          sessionStorage.setItem(AUTH_HASH_SESSION_KEY, inputHash);
+          err.classList.add('hidden');
+          input.value = '';
+          document.getElementById('auth-gate-modal').classList.add('hidden');
+          initDashboard();
+        } else {
+          err.querySelector('span:last-child').textContent = (res && res.message) || '密碼錯誤，請重新輸入！';
+          err.classList.remove('hidden');
+          input.value = '';
+          input.focus();
+        }
+      } catch (e) {
+        err.querySelector('span:last-child').textContent = '無法連線至後端驗證伺服器，請檢查網路或 GAS 部署狀態！';
         err.classList.remove('hidden');
-        input.value = '';
-        input.focus();
       }
     }
 
-    // 提供後台管理員自訂修改本地端密碼
+    // 提供後台管理員修改雲端後台管理密碼（同步更新至 GAS Script Properties）
     async function changeAdminPassword() {
       const newPass = prompt("請輸入新的後台管理密碼（至少 6 碼）：");
       if (!newPass || newPass.trim().length < 6) {
@@ -418,13 +459,24 @@
         alert("兩次輸入的密碼不一致！");
         return;
       }
-      const newHash = await hashAdminPassword(newPass.trim());
-      localStorage.setItem(STORAGE_KEY_ADMIN_PASS_HASH, newHash);
-      alert("✅ 後台管理密碼已成功更新！新密碼雜湊已儲存於您的本機端。");
+      try {
+        const newHash = await hashAdminPassword(newPass.trim());
+        const res = await postGasAdmin({ action: 'changeAdminPassword', newPassHash: newHash });
+        if (res && res.result === 'success') {
+          sessionStorage.setItem(AUTH_HASH_SESSION_KEY, newHash);
+          alert("✅ 後台管理密碼已成功更新至雲端安全區！");
+        } else {
+          alert("❌ 修改密碼失敗：" + ((res && res.message) || '未知錯誤'));
+        }
+      } catch (e) {
+        alert("❌ 修改密碼請求失敗：" + e.message);
+      }
     }
 
     function logoutAdmin() {
       sessionStorage.removeItem(AUTH_SESSION_KEY);
+      sessionStorage.removeItem(AUTH_HASH_SESSION_KEY);
+      adminRegistrations = [];
       window.location.href = 'index.html';
     }
 
@@ -442,19 +494,28 @@
 
     // 2. Initialize Dashboard
     function initDashboard() {
-      // 確保清除舊的測試 mock 資料
-      cleanOldMockEntries();
+      bindTableActionDelegation();
       switchProjectTab('family');
       fetchFromGoogleSheet(false);
     }
 
-    function cleanOldMockEntries() {
-      let list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
-      const mockIds = ['DC71-RELAY-101', 'DC71-FAM-205', 'DC71-FAM-1001', 'DC71-FAM-1002', 'DC71-FAM-1003', 'DC71-FAM-1004', 'DC71-FAM-1005', 'DC71-FAM-1006', 'DC71-FAM-1007', 'DC71-FAM-1008', 'DC71-FAM-1009', 'DC71-FAM-1010', 'DC71-FAM-1011', 'DC71-FAM-1012', 'DC71-FAM-1013', 'DC71-FAM-1014'];
-      const filtered = list.filter(item => !mockIds.includes(item.id));
-      if (filtered.length !== list.length) {
-        localStorage.setItem(STORAGE_KEY_REGISTRATIONS, JSON.stringify(filtered));
-      }
+    let tableDelegationBound = false;
+    function bindTableActionDelegation() {
+      if (tableDelegationBound) return;
+      const tbody = document.getElementById('project-table-body');
+      if (!tbody) return;
+      tbody.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-action]');
+        if (!btn) return;
+        const action = btn.dataset.action;
+        const regId = btn.dataset.regId || '';
+        if (action === 'delete' && regId) {
+          deleteSingleRegistration(regId, btn.dataset.targetName || '');
+        } else if (action === 'quick-push' && regId) {
+          openQuickSinglePush(regId);
+        }
+      });
+      tableDelegationBound = true;
     }
 
     // 3. Tab Switching
@@ -473,45 +534,39 @@
       renderActiveTable();
     }
 
-    // 4. Fetch list directly from Google Sheets API
+    // 4. Fetch list directly from Google Sheets API (授權 POST)
     async function fetchFromGoogleSheet(showToastAlert = true) {
       const syncIcon = document.getElementById('sync-icon');
       if (syncIcon) syncIcon.classList.add('animate-spin');
 
       try {
-        const resp = await fetch(GAS_URL + '?action=getAll', { method: 'GET', mode: 'cors' });
-        if (resp.ok) {
-          const res = await resp.json();
-          if (res) {
-            if (typeof res.lineTokenSet !== 'undefined') {
-              window.cloudLineTokenSet = res.lineTokenSet;
-              localStorage.setItem('dachuang_71_token_saved', res.lineTokenSet ? 'true' : 'false');
-              updateLineTokenBadge(res.lineTokenSet);
-            }
-            if (res.data) {
-              cloudData = res.data;
-              mergeCloudDataToLocal(cloudData);
-              if (showToastAlert) showToast('已成功從 Google 試算表同步最新名單！', true);
-            }
+        const res = await postGasAdmin({ action: 'getAll' });
+        if (res) {
+          if (typeof res.lineTokenSet !== 'undefined') {
+            window.cloudLineTokenSet = res.lineTokenSet;
+            updateLineTokenBadge(res.lineTokenSet);
+          }
+          if (res.data) {
+            cloudData = res.data;
+            mergeCloudDataToMemory(cloudData);
+            if (showToastAlert) showToast('已成功從 Google 試算表同步最新名單！', true);
           }
         }
       } catch (err) {
-        console.warn('雲端名冊同步暫停，改從本地暫存讀取:', err);
-        if (showToastAlert) showToast('雲端名單暫時無法讀取，已載入本地最新資料', false);
+        console.warn('雲端名冊同步失敗:', err);
+        if (showToastAlert) showToast('雲端名單讀取失敗：' + err.message, false);
       } finally {
         if (syncIcon) syncIcon.classList.remove('animate-spin');
         renderActiveTable();
       }
     }
 
-    function mergeCloudDataToLocal(cloud) {
-      const local = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
-      const localMap = new Map();
-      local.forEach(item => localMap.set(item.id, item));
+    function mergeCloudDataToMemory(cloud) {
+      const list = [];
 
-      // Merge Relay
+      // Relay
       (cloud.relay || []).forEach(r => {
-        localMap.set(r.id, {
+        list.push({
           id: r.id,
           type: 'relay',
           typeName: '薪傳大隊接力賽',
@@ -530,9 +585,9 @@
         });
       });
 
-      // Merge Family
+      // Family
       (cloud.family || []).forEach(f => {
-        localMap.set(f.id, {
+        list.push({
           id: f.id,
           type: 'family',
           typeName: '圈力衝刺 親子趣味競賽',
@@ -551,9 +606,9 @@
         });
       });
 
-      // Merge Volunteer
+      // Volunteer
       (cloud.volunteer || []).forEach(v => {
-        localMap.set(v.id, {
+        list.push({
           id: v.id,
           type: 'volunteer',
           typeName: '校慶熱血服務志工',
@@ -573,13 +628,12 @@
         });
       });
 
-      const merged = Array.from(localMap.values());
-      localStorage.setItem(STORAGE_KEY_REGISTRATIONS, JSON.stringify(merged));
+      adminRegistrations = list;
     }
 
     // 5. Render Active Table matching Exact Specified Columns
     function renderActiveTable() {
-      const list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
+      const list = adminRegistrations;
       const thead = document.getElementById('project-table-header');
       const tbody = document.getElementById('project-table-body');
       const summaryEl = document.getElementById('current-tab-summary');
@@ -644,7 +698,7 @@
               ${escapeHtml(item.id || '-')}
             </td>
             <td class="py-3.5 px-4 text-center">
-              <button onclick="deleteSingleRegistration('${item.id}', '${escapeHtml(item.parentName || item.leaderName || '')}')" 
+              <button type="button" data-action="delete" data-reg-id="${escapeHtml(item.id || '')}" data-target-name="${escapeHtml(item.parentName || item.leaderName || '')}" 
                       class="px-2.5 py-1 rounded-lg bg-red-50 text-red-600 hover:bg-red-600 hover:text-white border border-red-200 text-xs font-bold transition-all inline-flex items-center gap-1 active:scale-95"
                       title="自資料庫永久刪除">
                 <span class="material-symbols-outlined text-[15px]">delete</span>
@@ -689,7 +743,7 @@
                     <span class="w-1.5 h-1.5 rounded-full bg-[#06C755]"></span>
                     <span>${escapeHtml(item.lineDisplayName || '已連動')}</span>
                   </span>
-                  <button onclick="openQuickSinglePush('${item.id}')" class="px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-600 text-sky-700 hover:text-white border border-sky-200 text-[11px] font-bold transition-all inline-flex items-center gap-0.5 active:scale-95" title="單筆快捷推播給此帳號">
+                  <button type="button" data-action="quick-push" data-reg-id="${escapeHtml(item.id || '')}" class="px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-600 text-sky-700 hover:text-white border border-sky-200 text-[11px] font-bold transition-all inline-flex items-center gap-0.5 active:scale-95" title="單筆快捷推播給此帳號">
                     <span class="material-symbols-outlined text-[13px]">send</span>
                     <span>推播</span>
                   </button>
@@ -746,7 +800,7 @@
               ${escapeHtml(item.id || '-')}
             </td>
             <td class="py-3.5 px-4 text-center">
-              <button onclick="deleteSingleRegistration('${item.id}', '${escapeHtml(item.name || item.leaderName || '')}')" 
+              <button type="button" data-action="delete" data-reg-id="${escapeHtml(item.id || '')}" data-target-name="${escapeHtml(item.name || item.leaderName || '')}" 
                       class="px-2.5 py-1 rounded-lg bg-red-50 text-red-600 hover:bg-red-600 hover:text-white border border-red-200 text-xs font-bold transition-all inline-flex items-center gap-1 active:scale-95"
                       title="自資料庫永久刪除">
                 <span class="material-symbols-outlined text-[15px]">delete</span>
@@ -791,7 +845,7 @@
                     <span class="w-1.5 h-1.5 rounded-full bg-[#06C755]"></span>
                     <span>${escapeHtml(item.lineDisplayName || '已連動')}</span>
                   </span>
-                  <button onclick="openQuickSinglePush('${item.id}')" class="px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-600 text-sky-700 hover:text-white border border-sky-200 text-[11px] font-bold transition-all inline-flex items-center gap-0.5 active:scale-95" title="單筆快捷推播給此帳號">
+                  <button type="button" data-action="quick-push" data-reg-id="${escapeHtml(item.id || '')}" class="px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-600 text-sky-700 hover:text-white border border-sky-200 text-[11px] font-bold transition-all inline-flex items-center gap-0.5 active:scale-95" title="單筆快捷推播給此帳號">
                     <span class="material-symbols-outlined text-[13px]">send</span>
                     <span>推播</span>
                   </button>
@@ -848,7 +902,7 @@
               ${escapeHtml(item.id || '-')}
             </td>
             <td class="py-3.5 px-4 text-center">
-              <button onclick="deleteSingleRegistration('${item.id}', '${escapeHtml(item.studentName || '')}')" 
+              <button type="button" data-action="delete" data-reg-id="${escapeHtml(item.id || '')}" data-target-name="${escapeHtml(item.studentName || '')}" 
                       class="px-2.5 py-1 rounded-lg bg-red-50 text-red-600 hover:bg-red-600 hover:text-white border border-red-200 text-xs font-bold transition-all inline-flex items-center gap-1 active:scale-95"
                       title="自資料庫永久刪除">
                 <span class="material-symbols-outlined text-[15px]">delete</span>
@@ -895,7 +949,7 @@
                     <span class="w-1.5 h-1.5 rounded-full bg-[#06C755]"></span>
                     <span>${escapeHtml(item.lineDisplayName || '已連動')}</span>
                   </span>
-                  <button onclick="openQuickSinglePush('${item.id}')" class="px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-600 text-sky-700 hover:text-white border border-sky-200 text-[11px] font-bold transition-all inline-flex items-center gap-0.5 active:scale-95" title="單筆快捷推播給此帳號">
+                  <button type="button" data-action="quick-push" data-reg-id="${escapeHtml(item.id || '')}" class="px-2 py-0.5 rounded-lg bg-sky-50 hover:bg-sky-600 text-sky-700 hover:text-white border border-sky-200 text-[11px] font-bold transition-all inline-flex items-center gap-0.5 active:scale-95" title="單筆快捷推播給此帳號">
                     <span class="material-symbols-outlined text-[13px]">send</span>
                     <span>推播</span>
                   </button>
@@ -911,7 +965,7 @@
       }
     }
 
-    // 6. Delete Single Registration (Sync with Google Sheet)
+    // 6. Delete Single Registration (Sync with Google Sheet via Authorized POST)
     async function deleteSingleRegistration(regId, targetName) {
       if (!confirm(`確定要刪除報名編號【${regId}】${targetName ? `（${targetName}）` : ''} 嗎？\n\n⚠️ 此操作將同時從 Google 試算表雲端資料庫永久刪除該筆資料！`)) {
         return;
@@ -919,57 +973,59 @@
 
       showToast(`正在從 Google 試算表同步刪除【${regId}】...`, true);
 
-      // 1. Call GAS delete endpoint
-      let gasDeleted = false;
       try {
-        const resp = await fetch(`${GAS_URL}?action=delete&regId=${encodeURIComponent(regId)}`, {
-          method: 'GET',
-          mode: 'cors'
-        });
-        if (resp.ok) {
-          const res = await resp.json();
-          gasDeleted = res && res.deleted;
+        const res = await postGasAdmin({ action: 'delete', regId: regId });
+        if (!res || res.result !== 'success') {
+          showToast(`刪除失敗：${(res && res.message) || '未知錯誤'}`, false);
+          return;
         }
+        adminRegistrations = adminRegistrations.filter(item => item.id !== regId);
+        renderActiveTable();
+        showToast(`✅ 已成功刪除【${regId}】，並已同步更新資料庫！`, true);
       } catch (err) {
-        console.warn('GAS 刪除請求發送失敗，嘗試 POST 或本地刪除:', err);
+        console.warn('GAS 刪除請求發送失敗:', err);
+        showToast(`刪除失敗：${err.message}`, false);
       }
-
-      // 2. Remove from LocalStorage
-      let list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
-      const beforeLen = list.length;
-      list = list.filter(item => item.id !== regId);
-      localStorage.setItem(STORAGE_KEY_REGISTRATIONS, JSON.stringify(list));
-
-      // 3. Update active table & toast
-      renderActiveTable();
-      showToast(`✅ 已成功刪除【${regId}】，並已同步更新資料庫！`, true);
     }
 
-    // 7. Clear All Test Data (Sync with Google Sheet)
+    // 7. Clear All Test Data (Sync with Google Sheet via Authorized POST)
     async function confirmClearAllTestData() {
-      if (!confirm('⚠️ 警告：確定要清除所有測試名冊資料嗎？\n\n此操作將會清空本機測試名單，並發送指令同步清空 Google 試算表中的所有名單列（表頭欄位格式將完整保留）。')) {
+      if (!confirm('⚠️ 警告：確定要清除所有測試名冊資料嗎？\n\n此操作將會發送授權指令同步清空 Google 試算表中的所有名單列（表頭欄位格式將完整保留）。')) {
         return;
       }
 
       showToast('正在向 Google 試算表發送清空測試資料指令...', true);
 
       try {
-        await fetch(`${GAS_URL}?action=clearAll`, { method: 'GET', mode: 'cors' });
+        const res = await postGasAdmin({ action: 'clearAll' });
+        if (!res || res.result !== 'success') {
+          showToast(`清空失敗：${(res && res.message) || '未知錯誤'}`, false);
+          return;
+        }
+        adminRegistrations = [];
+        cloudData = { family: [], relay: [], volunteer: [] };
+        renderActiveTable();
+        showToast('🎉 所有測試名單已全數清空！系統回歸乾淨上線狀態。', true);
       } catch (err) {
         console.warn('GAS clearAll attempt:', err);
+        showToast(`清空失敗：${err.message}`, false);
       }
+    }
 
-      // Clear local storage
-      localStorage.setItem(STORAGE_KEY_REGISTRATIONS, '[]');
-      cloudData = { family: [], relay: [], volunteer: [] };
-
-      renderActiveTable();
-      showToast('🎉 所有測試名單已全數清空！系統回歸乾淨上線狀態。', true);
+    // CSV 安全儲存格格式化（防止雙引號破壞欄位與 Excel 公式注入 = + - @）
+    function csvSafeCell(val, preserveLeadingZero = false) {
+      let str = (val === null || val === undefined) ? '' : String(val);
+      if (preserveLeadingZero) {
+        str = '\t' + str;
+      } else if (/^[=+\-@\t\r]/.test(str)) {
+        str = "'" + str;
+      }
+      return `"${str.replace(/"/g, '""')}"`;
     }
 
     // 8. Export CSV based on Current Tab
     function exportCSV() {
-      const list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
+      const list = adminRegistrations;
       let headers = [];
       let rows = [];
       let filename = '';
@@ -979,15 +1035,15 @@
         if (familyList.length === 0) return alert('目前無親子趣味競賽名單可匯出');
         headers = ['編號', '報名日期時間', '家長姓名', 'Email', '行動電話', '學生姓名', '學生年級', '學生班級', '錄取狀態'];
         rows = familyList.map(i => [
-          `"${i.id || ''}"`,
-          `"${i.date || ''}"`,
-          `"${i.parentName || i.leaderName || ''}"`,
-          `"${i.email || ''}"`,
-          `"\t${formatPhone(i.phone)}"`,
-          `"${i.studentName || i.childName || ''}"`,
-          `"${i.studentGrade || ''}"`,
-          `"${i.studentClass || ''}"`,
-          `"${i.status || ''}"`
+          csvSafeCell(i.id || ''),
+          csvSafeCell(i.date || ''),
+          csvSafeCell(i.parentName || i.leaderName || ''),
+          csvSafeCell(i.email || ''),
+          csvSafeCell(formatPhone(i.phone), true),
+          csvSafeCell(i.studentName || i.childName || ''),
+          csvSafeCell(i.studentGrade || ''),
+          csvSafeCell(i.studentClass || ''),
+          csvSafeCell(i.status || '')
         ]);
         filename = `71大庄校慶_圈力衝刺親子賽名冊_${new Date().toISOString().slice(0, 10)}.csv`;
       } else if (currentTab === 'relay') {
@@ -995,16 +1051,16 @@
         if (relayList.length === 0) return alert('目前無大隊接力名單可匯出');
         headers = ['編號', '報名日期時間', '姓名', '性別', 'Email', '出生年次', '行動電話', '校友畢業年度', '報名組別', '錄取狀態'];
         rows = relayList.map(i => [
-          `"${i.id || ''}"`,
-          `"${i.date || ''}"`,
-          `"${i.name || i.leaderName || ''}"`,
-          `"${i.gender || ''}"`,
-          `"${i.email || ''}"`,
-          `"${i.birthYear || ''}"`,
-          `"\t${formatPhone(i.phone)}"`,
-          `"${i.gradYear || ''}"`,
-          `"${i.category || ''}"`,
-          `"${i.status || ''}"`
+          csvSafeCell(i.id || ''),
+          csvSafeCell(i.date || ''),
+          csvSafeCell(i.name || i.leaderName || ''),
+          csvSafeCell(i.gender || ''),
+          csvSafeCell(i.email || ''),
+          csvSafeCell(i.birthYear || ''),
+          csvSafeCell(formatPhone(i.phone), true),
+          csvSafeCell(i.gradYear || ''),
+          csvSafeCell(i.category || ''),
+          csvSafeCell(i.status || '')
         ]);
         filename = `71大庄校慶_薪傳大隊接力名冊_${new Date().toISOString().slice(0, 10)}.csv`;
       } else {
@@ -1012,17 +1068,17 @@
         if (volList.length === 0) return alert('目前無志工名單可匯出');
         headers = ['編號', '報名日期時間', '學生姓名', '學校班級', '學生手機', '家長姓名與關係', '家長手機', 'Email', '是否為校友', '服務組別', '錄取狀態'];
         rows = volList.map(i => [
-          `"${i.id || ''}"`,
-          `"${i.date || ''}"`,
-          `"${i.studentName || ''}"`,
-          `"${i.schoolClass || ''}"`,
-          `"\t${formatPhone(i.phoneSelf || i.phone)}"`,
-          `"${i.parentRel || ''}"`,
-          `"\t${formatPhone(i.phoneParent)}"`,
-          `"${i.email || ''}"`,
-          `"${i.isAlumni || ''}"`,
-          `"${i.serviceRoles || ''}"`,
-          `"${i.status || ''}"`
+          csvSafeCell(i.id || ''),
+          csvSafeCell(i.date || ''),
+          csvSafeCell(i.studentName || ''),
+          csvSafeCell(i.schoolClass || ''),
+          csvSafeCell(formatPhone(i.phoneSelf || i.phone), true),
+          csvSafeCell(i.parentRel || ''),
+          csvSafeCell(formatPhone(i.phoneParent), true),
+          csvSafeCell(i.email || ''),
+          csvSafeCell(i.isAlumni || ''),
+          csvSafeCell(i.serviceRoles || ''),
+          csvSafeCell(i.status || '')
         ]);
         filename = `71大庄校慶_熱血志工名冊_${new Date().toISOString().slice(0, 10)}.csv`;
       }
@@ -1040,7 +1096,12 @@
 
     function escapeHtml(str) {
       if (!str) return '';
-      return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+      return String(str)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
     }
 
     // ==========================================
@@ -1077,7 +1138,7 @@
     function refreshLinePickerSubgroups(prefix) {
       const cat = document.getElementById(`${prefix}-select-category`).value;
       const subSelect = document.getElementById(`${prefix}-select-subgroup`);
-      const list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
+      const list = adminRegistrations;
 
       const scoped = list.filter(i => cat === 'all' || i.type === cat);
       const uniqueSubs = Array.from(new Set(scoped.map(getSubGroupLabel))).filter(Boolean);
@@ -1096,7 +1157,7 @@
       const statusFilter = document.getElementById(`${prefix}-select-status`).value;
       const keyword = (document.getElementById(`${prefix}-search-input`).value || '').trim().toLowerCase();
 
-      const list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
+      const list = adminRegistrations;
 
       const matched = list.filter(item => {
         if (cat !== 'all' && item.type !== cat) return false;
@@ -1221,16 +1282,11 @@
       btn.textContent = '推播發送中...';
 
       try {
-        const resp = await fetch(GAS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: JSON.stringify({
-            action: 'sendAdmissionNotices',
-            category: category,
-            regIds: regIds
-          })
+        const res = await postGasAdmin({
+          action: 'sendAdmissionNotices',
+          category: category,
+          regIds: regIds
         });
-        const res = await resp.json();
         if (res.result === 'success') {
           alert(`🎉 ${res.message}`);
           closeAdmissionModal();
@@ -1284,18 +1340,13 @@
       btn.textContent = '群發廣播中...';
 
       try {
-        const resp = await fetch(GAS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: JSON.stringify({
-            action: 'sendPreGameNotice',
-            category: category,
-            regIds: regIds,
-            noticeTitle: title,
-            noticeContent: content
-          })
+        const res = await postGasAdmin({
+          action: 'sendPreGameNotice',
+          category: category,
+          regIds: regIds,
+          noticeTitle: title,
+          noticeContent: content
         });
-        const res = await resp.json();
         if (res.result === 'success') {
           alert(`🎉 ${res.message}`);
           closePreGameModal();
@@ -1316,7 +1367,7 @@
     let currentQuickSingleItem = null;
 
     function openQuickSinglePush(regId) {
-      const list = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
+      const list = adminRegistrations;
       const item = list.find(i => i.id === regId);
       if (!item) return alert('找不到該筆報名資料，請重新整理後再試！');
       if (!item.lineUserId || !String(item.lineUserId).startsWith('U')) {
@@ -1347,16 +1398,11 @@
       btn.textContent = '發送中...';
 
       try {
-        const resp = await fetch(GAS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: JSON.stringify({
-            action: 'sendAdmissionNotices',
-            category: item.type,
-            regId: item.id
-          })
+        const res = await postGasAdmin({
+          action: 'sendAdmissionNotices',
+          category: item.type,
+          regId: item.id
         });
-        const res = await resp.json();
         if (res.result === 'success') {
           alert(`🎉 ${res.message}`);
           closeQuickSinglePush();
@@ -1445,12 +1491,7 @@
       if (token) {
         showToast('正在將 Channel Access Token 儲存至雲端 Script Properties...', true);
         try {
-          const resp = await fetch(GAS_URL, {
-            method: 'POST',
-            headers: { 'Content-Type': 'text/plain' },
-            body: JSON.stringify({ action: 'updateLineToken', token: token })
-          });
-          const res = await resp.json();
+          const res = await postGasAdmin({ action: 'updateLineToken', token: token });
           if (res.result === 'success') {
             window.cloudLineTokenSet = true;
             localStorage.setItem('dachuang_71_token_saved', 'true');
@@ -1483,12 +1524,7 @@
       btn.textContent = '測試推播中...';
 
       try {
-        const resp = await fetch(GAS_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'text/plain' },
-          body: JSON.stringify({ action: 'testLinePush', testUserId: testUserId })
-        });
-        const res = await resp.json();
+        const res = await postGasAdmin({ action: 'testLinePush', testUserId: testUserId });
         if (res.result === 'success') {
           alert('🎉 測試推播成功！請查看您的手機 LINE 聊天室是否已收到卡片。');
         } else {

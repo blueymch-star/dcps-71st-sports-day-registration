@@ -905,10 +905,8 @@
       }
     }
 
-    // ---------- 大會後台密碼驗證 (SHA-256 雜湊安全比對，無明文) ----------
-    const STORAGE_KEY_ADMIN_PASS_HASH = 'dachuang_71_admin_pass_hash';
-    // 預設密碼 183618 之 SHA-256 雜湊值 (防竄改與原始碼竊取)
-    const DEFAULT_ADMIN_HASH = 'aaaa9a15028622a950bf7fb80cd1ce6230183b6ce0e05013e9b1ce6723b6a935';
+    // ---------- 大會後台密碼驗證 (後端 GAS 驗證，前端不存放任何預設密碼或雜湊) ----------
+    const INDEX_GAS_URL = 'https://script.google.com/macros/s/AKfycbyGQ7p0Miioq7GMv_klUgy8kFaiNHoG9L0PvnHsnRzlOC3Eijwi5Ow5jsaT-3AEU0zh/exec';
 
     async function hashAdminPassword(str) {
       const utf8 = new TextEncoder().encode(str);
@@ -942,18 +940,29 @@
       const inputVal = input.value.trim();
       if (!inputVal) return;
 
-      const inputHash = await hashAdminPassword(inputVal);
-      // 優先讀取本地端自訂的密碼雜湊，若無則比對預設雜湊
-      const activeHash = localStorage.getItem(STORAGE_KEY_ADMIN_PASS_HASH) || DEFAULT_ADMIN_HASH;
-
-      if (inputHash === activeHash) {
-        sessionStorage.setItem('dachuang_71_admin_auth', 'true');
-        closeAdminPrompt();
-        window.location.href = 'admin.html';
-      } else {
+      err.classList.add('hidden');
+      try {
+        const inputHash = await hashAdminPassword(inputVal);
+        const resp = await fetch(INDEX_GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'verifyAdmin', adminPassHash: inputHash })
+        });
+        const res = await resp.json();
+        if (res && res.result === 'success') {
+          sessionStorage.setItem('dachuang_71_admin_auth', 'true');
+          sessionStorage.setItem('dachuang_71_admin_pass_session_hash', inputHash);
+          closeAdminPrompt();
+          window.location.href = 'admin.html';
+        } else {
+          err.textContent = (res && res.message) || '密碼錯誤，請重新輸入！';
+          err.classList.remove('hidden');
+          input.value = '';
+          input.focus();
+        }
+      } catch (e) {
+        err.textContent = '無法連線至驗證伺服器，請稍後再試。';
         err.classList.remove('hidden');
-        input.value = '';
-        input.focus();
       }
     }
 
@@ -1057,7 +1066,7 @@
       renderInquiryResults('', '');
     }
 
-    function searchRegistration() {
+    async function searchRegistration() {
       const nameInput = (document.getElementById('inquiry-name')?.value || '').trim();
       const phoneInput = (document.getElementById('inquiry-phone')?.value || '').trim();
 
@@ -1068,7 +1077,34 @@
         return;
       }
 
-      // 同步最新本地與試算表資料庫
+      const container = document.getElementById('inquiry-results-container');
+      if (container) {
+        container.innerHTML = `
+          <div class="p-8 text-center bg-surface-container-lowest rounded-2xl border border-surface-container shadow-sm flex flex-col items-center gap-2">
+            <span class="material-symbols-outlined text-3xl animate-spin text-primary">sync</span>
+            <p class="text-xs font-bold text-on-surface">正在安全核驗報名資料...</p>
+          </div>
+        `;
+      }
+
+      // 優先向 GAS 後端執行伺服器端核驗（只回傳已遮罩之單筆符合結果，不下載全校名冊）
+      try {
+        const resp = await fetch(INDEX_GAS_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+          body: JSON.stringify({ action: 'inquiry', name: nameInput, phone: phoneInput })
+        });
+        if (resp.ok) {
+          const json = await resp.json();
+          if (json && json.result === 'success' && Array.isArray(json.records)) {
+            renderInquiryResults(nameInput, phoneInput, json.records);
+            return;
+          }
+        }
+      } catch (e) {
+        // 離線時退回本機已報名紀錄比對
+      }
+
       try {
         registrations = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
       } catch (e) {}
@@ -1076,7 +1112,7 @@
       renderInquiryResults(nameInput, phoneInput);
     }
 
-    function renderInquiryResults(queryName = '', queryPhone = '') {
+    function renderInquiryResults(queryName = '', queryPhone = '', serverRecords = null) {
       const container = document.getElementById('inquiry-results-container');
       if (!container) return;
 
@@ -1108,7 +1144,7 @@
       }
       const cleanQName = queryName.toLowerCase();
 
-      const filtered = registrations.filter(r => {
+      const filtered = Array.isArray(serverRecords) ? serverRecords : registrations.filter(r => {
         // (A) 電話比對：檢查 phone, contactPhone, phoneSelf, phoneParent
         const phoneList = [r.phone, r.contactPhone, r.phoneSelf, r.phoneParent]
           .filter(Boolean)
@@ -1181,10 +1217,12 @@
           </span>
         </div>
       ` + filtered.map(r => {
-        const maskedLeader = maskName(r.leaderName || r.name || r.studentName);
-        const maskedPhone = maskPhone(r.phone || r.phoneSelf || r.phoneParent);
-        const maskedTeam = maskTeamName(r.teamName || '報名隊伍');
+        const isServerMasked = Array.isArray(serverRecords);
+        const maskedLeader = isServerMasked ? (r.leaderName || '') : maskName(r.leaderName || r.name || r.studentName);
+        const maskedPhone = isServerMasked ? (r.phone || '') : maskPhone(r.phone || r.phoneSelf || r.phoneParent);
+        const maskedTeam = isServerMasked ? (r.teamName || '報名隊伍') : maskTeamName(r.teamName || '報名隊伍');
         const roleOrCategory = r.category || r.roles || (r.type === 'volunteer' ? '校慶服務志工' : '校慶競賽項目');
+        const safeId = escapeHtml(r.id || '');
 
         return `
           <div class="relative w-full rounded-2xl overflow-hidden shadow-md bg-surface-container-lowest border border-surface-container p-5 flex flex-col gap-3.5">
@@ -1199,7 +1237,7 @@
                 </div>
               </div>
               <span class="font-mono text-xs font-bold px-2.5 py-1 rounded-full bg-surface-container text-on-surface border border-surface-container-highest">
-                ${r.id}
+                ${safeId}
               </span>
             </div>
 
@@ -1242,7 +1280,7 @@
                   <span class="text-[10px] text-on-surface-variant">檢錄報到時向大會人員出示本代碼</span>
                 </div>
               </div>
-              <button onclick="downloadPassSim('${r.id}')" class="px-3 py-1.5 rounded-lg bg-primary text-white hover:bg-primary/90 text-xs font-bold active:scale-95 transition-all flex items-center gap-1 shadow-sm">
+              <button onclick="downloadPassSim('${safeId}')" class="px-3 py-1.5 rounded-lg bg-primary text-white hover:bg-primary/90 text-xs font-bold active:scale-95 transition-all flex items-center gap-1 shadow-sm">
                 <span class="material-symbols-outlined text-[16px]">download</span>
                 存證
               </button>

@@ -31,6 +31,227 @@ function setLineToken(token) {
   return { result: "error", message: "Token 不能為空" };
 }
 
+// ==========================================
+// 資安防護核心：後端管理員驗證、公式注入防護、伺服器端去識別化
+// ==========================================
+function sha256Hex(str) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(str || ""), Utilities.Charset.UTF_8);
+  return bytes.map(function (b) {
+    var v = (b < 0) ? b + 256 : b;
+    return (v < 16 ? "0" : "") + v.toString(16);
+  }).join("");
+}
+
+function timingSafeEqual(a, b) {
+  var sa = String(a || "");
+  var sb = String(b || "");
+  if (!sa || sa.length !== sb.length) return false;
+  var diff = 0;
+  for (var i = 0; i < sa.length; i++) {
+    diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getAdminPasswordHash() {
+  var props = PropertiesService.getScriptProperties();
+  var storedHash = props.getProperty("ADMIN_PASSWORD_HASH");
+  if (storedHash && /^[a-f0-9]{64}$/i.test(storedHash.trim())) {
+    return storedHash.trim().toLowerCase();
+  }
+  var plain = props.getProperty("ADMIN_PASSWORD");
+  if (plain && plain.trim().length >= 6) {
+    return sha256Hex(plain.trim());
+  }
+  return "";
+}
+
+/**
+ * 供管理員在 Apps Script 編輯器中執行一次以設定後台管理密碼
+ * 用法：於編輯器內建立暫時呼叫或於「專案設定 -> 指令碼屬性」新增 ADMIN_PASSWORD
+ */
+function setAdminPassword(newPlainPassword) {
+  var pw = String(newPlainPassword || "").trim();
+  if (pw.length < 6) {
+    throw new Error("管理密碼長度至少需 6 個字元");
+  }
+  var props = PropertiesService.getScriptProperties();
+  props.setProperty("ADMIN_PASSWORD_HASH", sha256Hex(pw));
+  props.deleteProperty("ADMIN_PASSWORD");
+  Logger.log("已安全更新 ADMIN_PASSWORD_HASH（SHA-256）");
+  return true;
+}
+
+function verifyAdminAuth(data) {
+  var expectedHash = getAdminPasswordHash();
+  if (!expectedHash) {
+    return {
+      ok: false,
+      code: "AUTH_NOT_CONFIGURED",
+      message: "後端尚未設定管理員密碼！請至 GAS 專案設定 -> 指令碼屬性新增 ADMIN_PASSWORD（至少 6 碼）。"
+    };
+  }
+  var providedHash = String((data && data.adminPassHash) || "").trim().toLowerCase();
+  if (!providedHash && data && data.adminPassword) {
+    providedHash = sha256Hex(String(data.adminPassword).trim());
+  }
+  if (!providedHash || !timingSafeEqual(providedHash, expectedHash)) {
+    return {
+      ok: false,
+      code: "UNAUTHORIZED",
+      message: "管理員密碼錯誤或未授權存取！"
+    };
+  }
+  return { ok: true };
+}
+
+function jsonResponse(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+// 防止 Google Sheets / Excel 公式注入（以 = + - @ 或控制字元開頭）
+function sanitizeSheetCell(val) {
+  if (val === null || val === undefined) return "";
+  var s = String(val).trim();
+  if (!s) return "";
+  if (/^[=+\-@\t\r]/.test(s)) {
+    return "'" + s;
+  }
+  return s;
+}
+
+function maskNameServer(name) {
+  var s = String(name || "").trim();
+  if (s.length <= 1) return s;
+  if (s.length === 2) return s.charAt(0) + "○";
+  if (s.length === 3) return s.charAt(0) + "○" + s.charAt(2);
+  var middle = "";
+  for (var i = 0; i < s.length - 2; i++) middle += "○";
+  return s.charAt(0) + middle + s.charAt(s.length - 1);
+}
+
+function maskPhoneServer(phone) {
+  var digits = String(phone || "").replace(/\D/g, "");
+  if (digits.length === 9 && digits.charAt(0) === "9") digits = "0" + digits;
+  if (digits.length >= 9) return digits.slice(0, 4) + "***" + digits.slice(-3);
+  if (digits.length >= 7) return digits.slice(0, 3) + "***" + digits.slice(-2);
+  return digits ? "***" : "";
+}
+
+function maskEmailServer(email) {
+  var s = String(email || "").trim();
+  var idx = s.indexOf("@");
+  if (idx <= 0) return "";
+  var user = s.substring(0, idx);
+  var domain = s.substring(idx + 1);
+  if (user.length <= 2) return user.charAt(0) + "*@" + domain;
+  return user.charAt(0) + "***" + user.charAt(user.length - 1) + "@" + domain;
+}
+
+// 伺服器端雙重核驗查詢（僅回傳已遮罩之符合紀錄，絕不暴露他人個資）
+function inquiryRegistrationsMasked(ss, data) {
+  var qName = normalizeNameForCheck(data.name || "");
+  var qPhone = normalizePhoneForCheck(data.phone || "");
+  if (!qName || qPhone.length < 7) {
+    return { result: "error", message: "請同時輸入完整姓名與至少 7 碼聯絡電話進行身分核驗！" };
+  }
+
+  function phoneMatches(storedPhone) {
+    var cp = normalizePhoneForCheck(storedPhone);
+    if (!cp || cp.length < 7) return false;
+    return cp === qPhone || cp.slice(-7) === qPhone.slice(-7);
+  }
+
+  function nameMatches(storedNames) {
+    for (var i = 0; i < storedNames.length; i++) {
+      var n = normalizeNameForCheck(storedNames[i]);
+      if (n && (n === qName || n.indexOf(qName) !== -1 || qName.indexOf(n) !== -1)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  var matches = [];
+
+  // 1. 大隊接力
+  var sRelay = ss.getSheetByName("大隊接力報名名冊");
+  if (sRelay && sRelay.getLastRow() > 1) {
+    var rRows = sRelay.getDataRange().getValues();
+    for (var i = 1; i < rRows.length; i++) {
+      var r = rRows[i];
+      if (phoneMatches(r[7]) && nameMatches([r[3]])) {
+        matches.push({
+          id: String(r[1] || ""),
+          type: "relay",
+          typeName: "庄情薪傳大隊接力賽",
+          category: String(r[2] || "校友組"),
+          teamName: String(r[2] || "校友組") + "・" + maskNameServer(r[3]),
+          leaderName: maskNameServer(r[3]),
+          phone: maskPhoneServer(cleanPhoneVal(r[7])),
+          email: maskEmailServer(r[5]),
+          status: String(r[9] || "正選"),
+          date: formatDateVal(r[0])
+        });
+      }
+    }
+  }
+
+  // 2. 親子趣味賽
+  var sFamily = ss.getSheetByName("親子趣味競賽名冊");
+  if (sFamily && sFamily.getLastRow() > 1) {
+    var fRows = sFamily.getDataRange().getValues();
+    for (var j = 1; j < fRows.length; j++) {
+      var f = fRows[j];
+      if (phoneMatches(f[4]) && nameMatches([f[2], f[5]])) {
+        matches.push({
+          id: String(f[1] || ""),
+          type: "family",
+          typeName: "圈力衝刺 親子趣味競賽",
+          category: "趣味賽・" + String(f[6] || "") + String(f[7] || ""),
+          teamName: String(f[6] || "") + String(f[7] || "") + " " + maskNameServer(f[5]) + " ＆ " + maskNameServer(f[2]),
+          leaderName: maskNameServer(f[2]) + " (家長)",
+          childName: maskNameServer(f[5]),
+          phone: maskPhoneServer(cleanPhoneVal(f[4])),
+          email: maskEmailServer(f[3]),
+          status: String(f[9] || "正選"),
+          date: formatDateVal(f[0])
+        });
+      }
+    }
+  }
+
+  // 3. 志工
+  var sVol = ss.getSheetByName("校慶服務志工名冊");
+  if (sVol && sVol.getLastRow() > 1) {
+    var vRows = sVol.getDataRange().getValues();
+    for (var k = 1; k < vRows.length; k++) {
+      var v = vRows[k];
+      if ((phoneMatches(v[4]) || phoneMatches(v[5])) && nameMatches([v[2], v[6]])) {
+        matches.push({
+          id: String(v[1] || ""),
+          type: "volunteer",
+          typeName: "校慶熱血服務志工",
+          category: String(v[9] || "綜合支援組"),
+          teamName: "志工隊・" + maskNameServer(v[2]),
+          leaderName: maskNameServer(v[2]),
+          phone: maskPhoneServer(cleanPhoneVal(v[4] || v[5])),
+          email: maskEmailServer(v[7]),
+          status: String(v[10] || "審核中"),
+          date: formatDateVal(v[0])
+        });
+      }
+    }
+  }
+
+  return {
+    result: "success",
+    count: matches.length,
+    records: matches
+  };
+}
+
 function doPost(e) {
   var lock = LockService.getScriptLock();
   lock.tryLock(10000); // 鎖定防並發衝突
@@ -50,71 +271,116 @@ function doPost(e) {
       data = e.parameter || {};
     }
 
-    // 0. LINE 專案 Token 管理與推播操作
+    // ==========================================
+    // 0. 管理員驗證與密碼變更（後端驗證，無前端明文）
+    // ==========================================
+    if (data.action === "verifyAdmin") {
+      var authCheck = verifyAdminAuth(data);
+      if (!authCheck.ok) {
+        return jsonResponse({ result: "error", code: authCheck.code, message: authCheck.message });
+      }
+      return jsonResponse({
+        result: "success",
+        lineTokenSet: (getLineToken() !== DEFAULT_LINE_ACCESS_TOKEN),
+        message: "管理員驗證通過"
+      });
+    }
+
+    if (data.action === "changeAdminPassword") {
+      var pwAuth = verifyAdminAuth(data);
+      if (!pwAuth.ok) {
+        return jsonResponse({ result: "error", code: pwAuth.code, message: pwAuth.message });
+      }
+      var newHash = String(data.newPassHash || "").trim().toLowerCase();
+      if (!/^[a-f0-9]{64}$/.test(newHash)) {
+        return jsonResponse({ result: "error", message: "新密碼格式無效" });
+      }
+      var props = PropertiesService.getScriptProperties();
+      props.setProperty("ADMIN_PASSWORD_HASH", newHash);
+      props.deleteProperty("ADMIN_PASSWORD");
+      return jsonResponse({ result: "success", message: "後台管理密碼已成功更新至雲端安全區！" });
+    }
+
+    // 伺服器端去識別化雙重核驗查詢（公開端點，只回傳已遮罩之符合紀錄）
+    if (data.action === "inquiry") {
+      return jsonResponse(inquiryRegistrationsMasked(ss, data));
+    }
+
+    // 管理員專用：讀取完整名冊（強制後端驗證，已自 doGet 移除）
+    if (data.action === "getAll" || data.action === "list") {
+      var listAuth = verifyAdminAuth(data);
+      if (!listAuth.ok) {
+        return jsonResponse({ result: "error", code: listAuth.code, message: listAuth.message });
+      }
+      var allData = getAllRegistrations(ss);
+      return jsonResponse({
+        status: "online",
+        result: "success",
+        data: allData,
+        lineTokenSet: (getLineToken() !== DEFAULT_LINE_ACCESS_TOKEN),
+        serverTime: new Date()
+      });
+    }
+
+    // 管理員專用：LINE 專案 Token 管理與推播操作
     if (data.action === "updateLineToken" || data.action === "saveLineToken") {
-      var tokenRes = setLineToken(data.token);
-      return ContentService.createTextOutput(JSON.stringify(tokenRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var tokAuth = verifyAdminAuth(data);
+      if (!tokAuth.ok) return jsonResponse({ result: "error", code: tokAuth.code, message: tokAuth.message });
+      return jsonResponse(setLineToken(data.token));
     }
 
     if (data.action === "sendAdmissionNotice" || data.action === "sendAdmissionNotices") {
-      var admRes = sendAdmissionNotices(ss, data);
-      return ContentService.createTextOutput(JSON.stringify(admRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var admAuth = verifyAdminAuth(data);
+      if (!admAuth.ok) return jsonResponse({ result: "error", code: admAuth.code, message: admAuth.message });
+      return jsonResponse(sendAdmissionNotices(ss, data));
     }
 
     if (data.action === "sendPreGameNotice" || data.action === "sendCustomNotice") {
-      var preRes = sendPreGameNotices(ss, data);
-      return ContentService.createTextOutput(JSON.stringify(preRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var preAuth = verifyAdminAuth(data);
+      if (!preAuth.ok) return jsonResponse({ result: "error", code: preAuth.code, message: preAuth.message });
+      return jsonResponse(sendPreGameNotices(ss, data));
     }
 
     if (data.action === "testLinePush") {
-      var testRes = testLinePushToUser(data.testUserId || data.userId);
-      return ContentService.createTextOutput(JSON.stringify(testRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var testAuth = verifyAdminAuth(data);
+      if (!testAuth.ok) return jsonResponse({ result: "error", code: testAuth.code, message: testAuth.message });
+      return jsonResponse(testLinePushToUser(data.testUserId || data.userId));
     }
 
-    // 公告管理操作（新增/發布即時公告）
+    // 管理員專用：公告管理操作（新增/發布即時公告）
     if (data.action === "addAnnouncement" || data.action === "saveAnnouncement") {
-      var annAddRes = addAnnouncementToSheet(ss, data);
-      return ContentService.createTextOutput(JSON.stringify(annAddRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var annAuth = verifyAdminAuth(data);
+      if (!annAuth.ok) return jsonResponse({ result: "error", code: annAuth.code, message: annAuth.message });
+      return jsonResponse(addAnnouncementToSheet(ss, data));
     }
 
-    // 編修薪傳接力報名資料（支援性別、出生年次與畢業年度修改）
+    // 編修薪傳接力報名資料（需驗證原登記電話或管理員權限）
     if (data.action === "updateRelay") {
-      var updRelayRes = updateRelayRegistrationInSheet(ss, data);
-      return ContentService.createTextOutput(JSON.stringify(updRelayRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse(updateRelayRegistrationInSheet(ss, data));
     }
 
-    // 編修親子趣味賽報名資料（支援年級與班級修改）
+    // 編修親子趣味賽報名資料（需驗證原登記電話或管理員權限）
     if (data.action === "updateFamily") {
-      var updRes = updateFamilyRegistrationInSheet(ss, data);
-      return ContentService.createTextOutput(JSON.stringify(updRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse(updateFamilyRegistrationInSheet(ss, data));
     }
 
-    // 取消報名並移動至「已取消報名」工作表
+    // 取消報名並移動至「已取消報名」工作表（需核對電話與姓名/編號，或管理員權限）
     if (data.action === "cancel") {
-      var cancelRes = cancelAndMoveRegistration(ss, data);
-      return ContentService.createTextOutput(JSON.stringify(cancelRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      return jsonResponse(cancelAndMoveRegistration(ss, data));
     }
 
-    // 刪除操作
+    // 管理員專用：刪除操作
     if (data.action === "delete") {
-      var delRes = deleteRegistrationById(ss, data.regId || data.id);
-      return ContentService.createTextOutput(JSON.stringify(delRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var delAuth = verifyAdminAuth(data);
+      if (!delAuth.ok) return jsonResponse({ result: "error", code: delAuth.code, message: delAuth.message });
+      return jsonResponse(deleteRegistrationById(ss, data.regId || data.id));
     }
 
-    // 清除所有資料操作
+    // 管理員專用：清除所有資料操作
     if (data.action === "clearAll" || data.action === "clearTest") {
-      var clearRes = clearAllTestRegistrations(ss);
-      return ContentService.createTextOutput(JSON.stringify(clearRes))
-        .setMimeType(ContentService.MimeType.JSON);
+      var clrAuth = verifyAdminAuth(data);
+      if (!clrAuth.ok) return jsonResponse({ result: "error", code: clrAuth.code, message: clrAuth.message });
+      return jsonResponse(clearAllTestRegistrations(ss));
     }
 
     // 防護：若帶有未知的 action，直接攔截回傳錯誤，絕不誤入新增報名流程
@@ -257,17 +523,17 @@ function doPost(e) {
 
       sheetFamily.appendRow([
         timestamp,
-        regId,
-        parentName,
-        email,
+        sanitizeSheetCell(regId),
+        sanitizeSheetCell(parentName),
+        sanitizeSheetCell(email),
         formatPhoneForSheet(phone),
-        studentName,
-        studentGrade,
-        studentClass,
-        combinedTitle,
+        sanitizeSheetCell(studentName),
+        sanitizeSheetCell(studentGrade),
+        sanitizeSheetCell(studentClass),
+        sanitizeSheetCell(combinedTitle),
         familyStatus,
-        lineUserId,
-        lineDisplayName,
+        sanitizeSheetCell(lineUserId),
+        sanitizeSheetCell(lineDisplayName),
         lineNoticeStatus
       ]);
       var lastRowFam = sheetFamily.getLastRow();
@@ -459,18 +725,18 @@ function doPost(e) {
 
       sheetVol.appendRow([
         timestamp,
-        volRegId,
-        data.studentName || "",
-        data.schoolClass || "",
+        sanitizeSheetCell(volRegId),
+        sanitizeSheetCell(data.studentName || ""),
+        sanitizeSheetCell(data.schoolClass || ""),
         formatPhoneForSheet(data.phoneSelf || data.phone || ""),
         formatPhoneForSheet(data.phoneParent || ""),
-        data.parentRel || "",
-        data.email || "",
-        isAlumni,
-        data.serviceRoles || "",
+        sanitizeSheetCell(data.parentRel || ""),
+        sanitizeSheetCell(data.email || ""),
+        sanitizeSheetCell(isAlumni),
+        sanitizeSheetCell(data.serviceRoles || ""),
         volStatus,
-        lineUserId,
-        lineDisplayName,
+        sanitizeSheetCell(lineUserId),
+        sanitizeSheetCell(lineDisplayName),
         lineNoticeStatus
       ]);
       var lastRowVol = sheetVol.getLastRow();
@@ -700,17 +966,17 @@ function doPost(e) {
 
     sheetRelay.appendRow([
       timestamp,
-      relayRegId,
-      category,
-      name,
-      gender,
-      emailRelay,
-      birthYear,
+      sanitizeSheetCell(relayRegId),
+      sanitizeSheetCell(category),
+      sanitizeSheetCell(name),
+      sanitizeSheetCell(gender),
+      sanitizeSheetCell(emailRelay),
+      sanitizeSheetCell(birthYear),
       formatPhoneForSheet(phoneRelay),
-      gradYear,
+      sanitizeSheetCell(gradYear),
       status,
-      lineUserId,
-      lineDisplayName,
+      sanitizeSheetCell(lineUserId),
+      sanitizeSheetCell(lineDisplayName),
       lineNoticeStatus
     ]);
     var lastRowRelay = sheetRelay.getLastRow();
@@ -822,47 +1088,23 @@ function doGet(e) {
   var params = e ? e.parameter || {} : {};
   var action = params.action || "";
 
-  // 0. 取消報名並移動至「已取消報名」工作表
-  if (action === "cancel") {
-    var cancelRes = cancelAndMoveRegistration(ss, params);
-    return ContentService.createTextOutput(JSON.stringify(cancelRes))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // 0.1 取得大會即時推播公告
+  // 1. 取得大會即時推播公告（唯一允許公開讀取之內容，不含個資）
   if (action === "getAnnouncements" || action === "announcements") {
     var annRes = getAnnouncementsFromSheet(ss);
-    return ContentService.createTextOutput(JSON.stringify(annRes))
-      .setMimeType(ContentService.MimeType.JSON);
+    return jsonResponse(annRes);
   }
 
-  // 1. 刪除指定編號
-  if (action === "delete") {
-    var regId = params.regId || params.id;
-    var delRes = deleteRegistrationById(ss, regId);
-    return ContentService.createTextOutput(JSON.stringify(delRes))
-      .setMimeType(ContentService.MimeType.JSON);
+  // 安全防護：所有名冊讀取(getAll)、刪除(delete)、清空(clearAll)、取消(cancel)
+  // 均已移至 doPost 並強制驗證權限，拒絕未授權 GET 存取
+  if (action === "getAll" || action === "list" || action === "delete" || action === "clearAll" || action === "clearTest" || action === "cancel") {
+    return jsonResponse({
+      result: "error",
+      code: "METHOD_NOT_ALLOWED",
+      message: "為保護個資安全，此操作僅限授權 POST 請求存取。"
+    });
   }
 
-  // 2. 清除所有測試名單
-  if (action === "clearAll" || action === "clearTest") {
-    var clearRes = clearAllTestRegistrations(ss);
-    return ContentService.createTextOutput(JSON.stringify(clearRes))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // 3. 取得所有名冊
-  if (action === "getAll" || action === "list") {
-    var allData = getAllRegistrations(ss);
-    return ContentService.createTextOutput(JSON.stringify({
-      status: "online",
-      data: allData,
-      lineTokenSet: (getLineToken() !== DEFAULT_LINE_ACCESS_TOKEN),
-      serverTime: new Date()
-    })).setMimeType(ContentService.MimeType.JSON);
-  }
-
-  // 4. 預設回傳人數統計
+  // 2. 預設回傳人數統計（純計數，不含任何個資）
   var sheetFamily = ss.getSheetByName("親子趣味競賽名冊");
   var sheetRelay = ss.getSheetByName("大隊接力報名名冊");
   var sheetVol = ss.getSheetByName("校慶服務志工名冊");
@@ -882,15 +1124,14 @@ function doGet(e) {
     }
   }
   
-  return ContentService.createTextOutput(JSON.stringify({
+  return jsonResponse({
     status: "online",
     familyCount: familyCount,
     relayCount: relayCount,
     relayDivisionCounts: relayDivisionCounts,
     volunteerCount: volunteerCount,
-    lineTokenSet: (getLineToken() !== DEFAULT_LINE_ACCESS_TOKEN),
     serverTime: new Date()
-  })).setMimeType(ContentService.MimeType.JSON);
+  });
 }
 
 // ==========================================
@@ -1482,6 +1723,10 @@ function cancelAndMoveRegistration(ss, data) {
   var cancelReason = String(data.cancelReason || "選手/家長自主線上取消").trim();
   var cancelTimestamp = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
 
+  var isAdmin = verifyAdminAuth(data).ok;
+  if (!isAdmin && (!inputPhone || inputPhone.length < 8)) {
+    return { result: "error", message: "為保護個資安全，自主取消必須提供完整登記電話號碼！" };
+  }
   if (!regId && !inputPhone) {
     return { result: "error", message: "請提供報名編號或登記電話以辦理取消" };
   }
@@ -1530,13 +1775,14 @@ function cancelAndMoveRegistration(ss, data) {
       var rowName = String(row[conf.nameCol] || "").trim().toLowerCase();
 
       var isMatched = false;
-      if (regId && rowId && rowId.toLowerCase() === regId.toLowerCase()) {
+      var phoneMatched = inputPhone && rowPhone && (inputPhone === rowPhone || (inputPhone.length >= 8 && rowPhone.endsWith(inputPhone.slice(-8))));
+      var idMatched = regId && rowId && rowId.toLowerCase() === regId.toLowerCase();
+
+      if (isAdmin && idMatched) {
         isMatched = true;
-      } else if (inputPhone && rowPhone) {
-        if (inputPhone === rowPhone || (inputPhone.length >= 8 && rowPhone.endsWith(inputPhone.slice(-8)))) {
-          if (!inputName || rowName.includes(inputName) || inputName.includes(rowName)) {
-            isMatched = true;
-          }
+      } else if (phoneMatched) {
+        if (idMatched || !inputName || rowName.includes(inputName) || inputName.includes(rowName)) {
+          isMatched = true;
         }
       }
 
@@ -1962,7 +2208,7 @@ function addAnnouncementToSheet(ss, data) {
       return { status: "error", message: "公告內容不得為空" };
     }
 
-    sheet.appendRow([time, tag, content, status]);
+    sheet.appendRow([sanitizeSheetCell(time), sanitizeSheetCell(tag), sanitizeSheetCell(content), sanitizeSheetCell(status)]);
     return { status: "success", message: "公告已成功發布並寫入試算表！" };
   } catch (err) {
     return { status: "error", message: err.toString() };
@@ -1970,7 +2216,7 @@ function addAnnouncementToSheet(ss, data) {
 }
 
 
-// 編修更新親子趣味賽報名資料
+// 編修更新親子趣味賽報名資料（強制核驗原登記電話或管理員權限）
 function updateFamilyRegistrationInSheet(ss, data) {
   try {
     var sheet = ss.getSheetByName("親子趣味競賽名冊");
@@ -1979,16 +2225,25 @@ function updateFamilyRegistrationInSheet(ss, data) {
     var regId = String(data.regId || "").trim();
     if (!regId) return { status: "error", message: "缺少報名編號" };
 
+    var isAdmin = verifyAdminAuth(data).ok;
+    var verifyPhone = normalizePhoneForCheck(data.verifyPhone || data.originalPhone || data.phone || "");
+
     var rows = sheet.getDataRange().getValues();
     for (var i = 1; i < rows.length; i++) {
       if (String(rows[i][1] || "").trim() === regId) {
+        var existingPhone = normalizePhoneForCheck(rows[i][4]);
+        if (!isAdmin) {
+          if (!verifyPhone || verifyPhone.length < 8 || (verifyPhone !== existingPhone && existingPhone.slice(-8) !== verifyPhone.slice(-8))) {
+            return { status: "error", code: "UNAUTHORIZED", message: "原登記電話驗證失敗，無法修改他人資料！" };
+          }
+        }
         var r = i + 1;
-        var parentName = String(data.parentName || rows[i][2] || "").trim();
+        var parentName = sanitizeSheetCell(data.parentName || rows[i][2] || "");
         var phone = String(data.phone || rows[i][4] || "").trim();
-        var studentName = String(data.studentName || rows[i][5] || "").trim();
-        var studentGrade = String(data.studentGrade || rows[i][6] || "").trim();
-        var studentClass = String(data.studentClass || rows[i][7] || "").trim();
-        var combinedTitle = studentGrade + studentClass + " " + studentName + " ＆ " + parentName + " (家長)";
+        var studentName = sanitizeSheetCell(data.studentName || rows[i][5] || "");
+        var studentGrade = sanitizeSheetCell(data.studentGrade || rows[i][6] || "");
+        var studentClass = sanitizeSheetCell(data.studentClass || rows[i][7] || "");
+        var combinedTitle = sanitizeSheetCell(studentGrade + studentClass + " " + studentName + " ＆ " + parentName + " (家長)");
 
         sheet.getRange(r, 3).setValue(parentName);
         sheet.getRange(r, 5).setValue("'" + phone.replace(/^'/, ""));
@@ -2007,7 +2262,7 @@ function updateFamilyRegistrationInSheet(ss, data) {
 }
 
 
-// 編修更新薪傳大隊接力報名資料
+// 編修更新薪傳大隊接力報名資料（強制核驗原登記電話或管理員權限）
 function updateRelayRegistrationInSheet(ss, data) {
   try {
     var sheet = ss.getSheetByName("大隊接力報名名冊");
@@ -2016,16 +2271,25 @@ function updateRelayRegistrationInSheet(ss, data) {
     var regId = String(data.regId || "").trim();
     if (!regId) return { status: "error", message: "缺少報名編號" };
 
+    var isAdmin = verifyAdminAuth(data).ok;
+    var verifyPhone = normalizePhoneForCheck(data.verifyPhone || data.originalPhone || data.phone || "");
+
     var rows = sheet.getDataRange().getValues();
     for (var i = 1; i < rows.length; i++) {
       if (String(rows[i][1] || "").trim() === regId) {
+        var existingPhone = normalizePhoneForCheck(rows[i][7]);
+        if (!isAdmin) {
+          if (!verifyPhone || verifyPhone.length < 8 || (verifyPhone !== existingPhone && existingPhone.slice(-8) !== verifyPhone.slice(-8))) {
+            return { status: "error", code: "UNAUTHORIZED", message: "原登記電話驗證失敗，無法修改他人資料！" };
+          }
+        }
         var r = i + 1;
-        var name = String(data.name || rows[i][3] || "").trim();
-        var gender = String(data.gender || rows[i][4] || "").trim();
-        var email = String(data.email || rows[i][5] || "").trim();
-        var birthYear = String(data.birthYear || rows[i][6] || "").trim();
+        var name = sanitizeSheetCell(data.name || rows[i][3] || "");
+        var gender = sanitizeSheetCell(data.gender || rows[i][4] || "");
+        var email = sanitizeSheetCell(data.email || rows[i][5] || "");
+        var birthYear = sanitizeSheetCell(data.birthYear || rows[i][6] || "");
         var phone = String(data.phone || rows[i][7] || "").trim();
-        var gradYear = String(data.gradYear !== undefined ? data.gradYear : (rows[i][8] || "0")).trim();
+        var gradYear = sanitizeSheetCell(data.gradYear !== undefined ? data.gradYear : (rows[i][8] || "0"));
 
         sheet.getRange(r, 4).setValue(name);
         sheet.getRange(r, 5).setValue(gender);

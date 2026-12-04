@@ -988,10 +988,12 @@
       );
     }
 
+    let cloudVolunteerCount = null;
+
     // Dynamic Volunteer Count (嚴格依照資料庫確實人數呈現剩餘人數與報名數)
     function updateVolunteerCountUI() {
       const volList = getVolunteerRegistrations();
-      const currentCount = volList.length; // 確實報名人數
+      const currentCount = cloudVolunteerCount !== null ? cloudVolunteerCount : volList.length; // 確實報名人數
       const remaining = Math.max(0, MAX_VOLUNTEER_QUOTA - currentCount);
       const percent = Math.min(100, Math.round((currentCount / MAX_VOLUNTEER_QUOTA) * 100));
 
@@ -1257,21 +1259,15 @@
       toggleModal('modal-success');
     }
 
-    // 背景同步試算表最新志工資料
+    // 背景同步試算表最新志工人數統計（不下載他人個資）
     async function syncLatestVolunteerRegistrations() {
       try {
-        const fetchUrl = currentGasUrl + (currentGasUrl.includes('?') ? '&' : '?') + 'action=getRegistrations';
-        const res = await fetch(fetchUrl);
+        const res = await fetch(currentGasUrl);
         if (res.ok) {
           const data = await res.json();
-          if (Array.isArray(data)) {
-            let all = JSON.parse(localStorage.getItem(STORAGE_KEY_ALL_REG)) || [];
-            const otherRegs = all.filter(r => r.type !== 'volunteer' && (!r.typeName || !r.typeName.includes('志工')));
-            const remoteVolunteers = data.filter(r => r.type === 'volunteer' || (r.typeName && r.typeName.includes('志工')));
-            if (remoteVolunteers.length > 0) {
-              localStorage.setItem(STORAGE_KEY_ALL_REG, JSON.stringify([...otherRegs, ...remoteVolunteers]));
-              updateVolunteerCountUI();
-            }
+          if (data && typeof data.volunteerCount === 'number') {
+            cloudVolunteerCount = data.volunteerCount;
+            updateVolunteerCountUI();
           }
         }
       } catch(e) {

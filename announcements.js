@@ -9,7 +9,7 @@
  */
 
 (function () {
-  const SPREADSHEET_ID = '1YEfrsFcoD2DMbzaYmAn8WQeiFs91XaxSG4I2lS7iv3U';
+  // 資安防護：已移除前端 SPREADSHEET_ID 與 GViz 直連，避免試算表需公開檢視而外洩其他報名名冊分頁
   const DEFAULT_GAS_URL = 'https://script.google.com/macros/s/AKfycbyGQ7p0Miioq7GMv_klUgy8kFaiNHoG9L0PvnHsnRzlOC3Eijwi5Ow5jsaT-3AEU0zh/exec';
   const STORAGE_KEY_GAS_URL = 'dachuang_71_gas_url';
   const STORAGE_KEY_CACHE = 'dachuang_71_announcements_cache';
@@ -94,53 +94,7 @@
     container.innerHTML = html;
   }
 
-  // 通道 1：從 Google 試算表 GViz 直接讀取（只要試算表設為「知道連結者可檢視」即可瞬間同步）
-  async function fetchFromGViz() {
-    try {
-      const sheetName = encodeURIComponent('大會公告');
-      const url = `https://docs.google.com/spreadsheets/d/${SPREADSHEET_ID}/gviz/tq?tqx=out:json&sheet=${sheetName}&_t=${Date.now()}`;
-      const res = await fetch(url);
-      if (!res.ok) return null;
-      const text = await res.text();
-      // 解析 google gviz 的 json 格式
-      const jsonStart = text.indexOf('{');
-      const jsonEnd = text.lastIndexOf('}');
-      if (jsonStart === -1 || jsonEnd === -1) return null;
-      const data = JSON.parse(text.substring(jsonStart, jsonEnd + 1));
-      
-      const rows = data.table && data.table.rows ? data.table.rows : [];
-      if (rows.length === 0) return [];
-
-      const list = [];
-      rows.forEach((r, idx) => {
-        const c = r.c || [];
-        const timeVal = c[0] ? (c[0].f || c[0].v || '') : '';
-        const tagVal = c[1] ? (c[1].f || c[1].v || '') : '';
-        const contentVal = c[2] ? (c[2].f || c[2].v || '') : '';
-        const statusVal = c[3] ? (c[3].f || c[3].v || '顯示') : '顯示';
-
-        // 排除標題列重複
-        if (String(timeVal).includes('發布時間') || String(contentVal).includes('公告內容')) return;
-
-        if (String(statusVal).trim() !== '隱藏' && (tagVal || contentVal)) {
-          list.push({
-            id: idx,
-            time: String(timeVal).trim(),
-            tag: String(tagVal).trim() || '【大會公告】',
-            content: String(contentVal).trim(),
-            status: String(statusVal).trim()
-          });
-        }
-      });
-
-      return list.reverse();
-    } catch (e) {
-      console.warn('[Announcements] GViz 讀取失敗（可能試算表尚未開啟知道連結可檢視）:', e.message);
-      return null;
-    }
-  }
-
-  // 通道 2：從 Google Apps Script Web App 讀取
+  // 安全單一通道：從 Google Apps Script Web App 讀取「大會公告」（試算表保持「僅限受邀人員」不公開）
   async function fetchFromGAS() {
     const gasUrl = getGasUrl();
     if (!gasUrl) return null;
@@ -169,13 +123,9 @@
     return null;
   }
 
-  // 雙通道整合查詢
+  // 整合查詢（經由 GAS 安全代理，不要求試算表公開權限）
   async function fetchAnnouncements() {
-    let list = await fetchFromGViz();
-    
-    if (!list) {
-      list = await fetchFromGAS();
-    }
+    const list = await fetchFromGAS();
 
     if (Array.isArray(list)) {
       localStorage.setItem(STORAGE_KEY_CACHE, JSON.stringify(list));

@@ -839,10 +839,17 @@
       return { regular: 8, waitlist: 2, total: 10 };
     }
 
+    let cloudRelayDivisionCounts = null;
+
     function getDivisionCount(divName) {
+      const d = divName || currentSelectedDivision || '校友組';
+      if (cloudRelayDivisionCounts) {
+        if (d.includes('師長')) return Number(cloudRelayDivisionCounts['師長組'] || 0);
+        if (d.includes('家長')) return Number(cloudRelayDivisionCounts['家長會及家長組'] || 0);
+        return Number(cloudRelayDivisionCounts['校友組'] || 0);
+      }
       try {
         const all = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
-        const d = divName || currentSelectedDivision || '校友組';
         return all.filter(r =>
           (r.type === 'relay' || (r.id && r.id.includes('RELAY'))) &&
           isSameDivision(r.category, d)
@@ -1366,6 +1373,7 @@
         allReg = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS)) || [];
         const idx = allReg.findIndex(r => r.id === id);
         if (idx !== -1) {
+          const originalPhone = allReg[idx].phone || newPhone;
           const cat = allReg[idx].category || currentSelectedDivision || '校友組';
           allReg[idx].name = newName;
           allReg[idx].leaderName = newName;
@@ -1377,7 +1385,7 @@
           allReg[idx].email = newEmail;
           localStorage.setItem(STORAGE_KEY_REGISTRATIONS, JSON.stringify(allReg));
 
-          // 背景同步嘗試傳送更新給 GAS 雲端試算表
+          // 背景同步嘗試傳送更新給 GAS 雲端試算表（附原登記電話核驗）
           if (currentGasUrl && currentGasUrl.startsWith('http')) {
             fetch(currentGasUrl, {
               method: 'POST',
@@ -1386,6 +1394,7 @@
               body: JSON.stringify({
                 action: 'updateRelay',
                 regId: id,
+                verifyPhone: originalPhone,
                 name: newName,
                 gender: newGender,
                 birthYear: newBirthYear,
@@ -1510,42 +1519,21 @@
       setInterval(update, 1000);
     }
 
-    // ---------- Background Sync with GAS Cloud Spreadsheet ----------
+    // ---------- Background Sync with GAS Cloud Stats (僅同步人數統計，不下載他人個資) ----------
     async function syncLatestRelayRegistrations() {
       try {
         if (currentGasUrl && currentGasUrl.startsWith('http')) {
-          const res = await fetch(`${currentGasUrl}?action=getAll`);
+          const res = await fetch(currentGasUrl);
           if (res.ok) {
             const json = await res.json();
-            if (json && json.data && json.data.relay && Array.isArray(json.data.relay)) {
-              const existing = JSON.parse(localStorage.getItem(STORAGE_KEY_REGISTRATIONS) || '[]');
-              const nonRelay = existing.filter(r => r.type !== 'relay' && (!r.id || !r.id.includes('RELAY')));
-              
-              const remoteRelay = json.data.relay.map(r => ({
-                id: r.id,
-                type: 'relay',
-                typeName: '庄情薪傳大隊接力賽',
-                category: r.category,
-                name: r.name,
-                teamName: `${r.category}・${r.name}`,
-                leaderName: r.name,
-                gender: r.gender,
-                email: r.email,
-                birthYear: r.birthYear,
-                phone: r.phone,
-                gradYear: r.gradYear,
-                status: r.status,
-                gasStatus: '已同步雲端試算表',
-                date: r.timestamp
-              }));
-
-              localStorage.setItem(STORAGE_KEY_REGISTRATIONS, JSON.stringify([...remoteRelay, ...nonRelay]));
+            if (json && json.relayDivisionCounts) {
+              cloudRelayDivisionCounts = json.relayDivisionCounts;
               updateRelayCount();
             }
           }
         }
       } catch (e) {
-        // Offline / fallback to local storage safely
+        // Offline / fallback safely
       }
     }
 

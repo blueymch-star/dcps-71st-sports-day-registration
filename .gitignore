@@ -25,3 +25,9 @@ Desktop.ini
 scratch/
 test_*.js
 verify_*.js
+
+# PII / Roster Documents & Local Exports (個資名冊與匯出檔案排除，防誤推公開倉)
+*.docx
+*.xlsx
+*.xls
+*.csv
