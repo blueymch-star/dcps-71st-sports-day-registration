@@ -1127,7 +1127,8 @@
 
     // 判斷是否停止報名 (時間截止或額滿)
     function isFamilyClosed() {
-      return (Date.now() >= FAMILY_DEADLINE) || (getCurrentFamilyCount() >= MAX_TOTAL_QUOTA);
+      const FAMILY_FORCE_CLOSED = true;
+      return FAMILY_FORCE_CLOSED || (Date.now() >= FAMILY_DEADLINE) || (getCurrentFamilyCount() >= MAX_TOTAL_QUOTA);
     }
 
     // Get family registrations from storage

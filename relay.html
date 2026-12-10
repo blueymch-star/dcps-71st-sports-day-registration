@@ -1001,10 +1001,11 @@
     }
 
     // 報名截止時間：2026-12-04 12:00:00 (中午)
+    const RELAY_FORCE_CLOSED = true;
     const RELAY_DEADLINE = new Date('2026-12-04T12:00:00+08:00').getTime();
 
     function isRelayClosed() {
-      return Date.now() >= RELAY_DEADLINE;
+      return RELAY_FORCE_CLOSED || (Date.now() >= RELAY_DEADLINE);
     }
 
     // Form Submission & GAS Hook

@@ -391,6 +391,19 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
 
+    // ==========================================
+    // 全站報名截止總鎖定（伺服器端強制驗證，防止逾期或繞過前端送出）
+    // 截止時間：2026-12-04 12:00:00 (GMT+8)
+    // ==========================================
+    var REGISTRATION_FORCE_CLOSED = true;
+    var REGISTRATION_DEADLINE_MS = new Date("2026-12-04T12:00:00+08:00").getTime();
+    if (REGISTRATION_FORCE_CLOSED || Date.now() >= REGISTRATION_DEADLINE_MS) {
+      return jsonResponse({
+        result: "closed",
+        message: "報名已截止（12/4 中午 12:00 截止收件）\n若有其它問題請洽活動承辦人員"
+      });
+    }
+
     var formType = data.type || (data.parentName ? "family" : "relay");
     var timestamp = Utilities.formatDate(new Date(), "Asia/Taipei", "yyyy/MM/dd HH:mm:ss");
 

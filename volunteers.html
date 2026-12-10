@@ -206,8 +206,8 @@
               </span>
               <div class="flex flex-col min-w-0">
                 <div class="flex items-center gap-1.5 flex-wrap">
-                  <span class="font-headline-sm text-sm sm:text-headline-sm text-on-surface font-bold">志工甄選開放中</span>
-                  <span class="font-label-sm text-[11px] px-2 py-0.5 rounded-full bg-primary/10 text-primary font-bold tracking-wide shrink-0" id="quota-badge-volunteers">限定 20 人，剩餘 20 名</span>
+                  <span id="volunteer-status-title" class="font-headline-sm text-sm sm:text-headline-sm text-on-surface font-bold">志工報名已截止</span>
+                  <span class="font-label-sm text-[11px] px-2 py-0.5 rounded-full bg-error text-white font-bold tracking-wide shrink-0" id="quota-badge-volunteers">報名已截止 (12/4 中午止)</span>
                 </div>
               </div>
             </div>
@@ -591,10 +591,9 @@
             <span class="font-label-sm text-label-sm px-2 py-0.5 rounded-full bg-primary text-on-primary font-bold">名額倒數中</span>
           </div>
           
-          <button id="submit-volunteer-btn" type="submit" class="w-full py-4 px-space-lg rounded-full bg-primary hover:bg-primary-container active:scale-[0.98] text-on-primary font-headline-sm text-headline-sm tracking-wide shadow-lg shadow-primary/25 flex items-center justify-center gap-space-sm transition-all duration-200 font-bold">
-            <span class="material-symbols-outlined text-[24px]">check_circle</span>
-            <span id="submit-btn-text">立即送出志工報名表</span>
-            <span class="material-symbols-outlined text-[20px]">arrow_forward</span>
+          <button id="submit-volunteer-btn" type="submit" onclick="if(typeof isVolunteerClosed === 'function' && isVolunteerClosed()){ event.preventDefault(); toggleModal('modal-closed-notice'); }" class="w-full py-4 px-space-lg rounded-full bg-surface-container-highest text-on-surface-variant font-headline-sm text-headline-sm tracking-wide shadow-sm flex items-center justify-center gap-space-sm transition-all duration-200 font-bold cursor-not-allowed">
+            <span class="material-symbols-outlined text-[24px]">block</span>
+            <span id="submit-btn-text">報名已截止 (若有其它問題請洽活動承辦人員)</span>
           </button>
           
           <p class="font-label-sm text-label-sm text-center text-on-surface-variant mt-space-sm">
@@ -963,6 +962,12 @@
 
     // ---------- 志工資料庫限額與名冊設定 ----------
     const MAX_VOLUNTEER_QUOTA = 20;
+    const VOLUNTEER_FORCE_CLOSED = true;
+    const VOLUNTEER_DEADLINE = new Date('2026-12-04T12:00:00+08:00').getTime();
+
+    function isVolunteerClosed() {
+      return VOLUNTEER_FORCE_CLOSED || (Date.now() >= VOLUNTEER_DEADLINE);
+    }
 
     // 清理舊有的測試志工假資料
     function cleanupVolunteerMockData() {
@@ -997,10 +1002,19 @@
       const remaining = Math.max(0, MAX_VOLUNTEER_QUOTA - currentCount);
       const percent = Math.min(100, Math.round((currentCount / MAX_VOLUNTEER_QUOTA) * 100));
 
+      const closedByTime = isVolunteerClosed();
+
       // 1. 上方「志工甄選開放中」旁邊的燈號標籤：限定 20 人，剩餘 X 名
+      const statusTitle = document.getElementById('volunteer-status-title');
       const quotaBadge = document.getElementById('quota-badge-volunteers');
+      if (statusTitle) {
+        statusTitle.textContent = closedByTime ? '志工報名已截止' : '志工甄選開放中';
+      }
       if (quotaBadge) {
-        if (currentCount >= MAX_VOLUNTEER_QUOTA) {
+        if (closedByTime) {
+          quotaBadge.textContent = '報名已截止 (12/4 中午止)';
+          quotaBadge.className = 'font-label-sm text-[11px] px-2 py-0.5 rounded-full bg-error text-white font-bold tracking-wide shrink-0';
+        } else if (currentCount >= MAX_VOLUNTEER_QUOTA) {
           quotaBadge.textContent = '限定 20 人・已額滿 (候補審核中)';
           quotaBadge.className = 'font-label-sm text-label-sm px-2 py-0.5 rounded-full bg-error text-white font-bold tracking-wide';
         } else {
@@ -1029,11 +1043,14 @@
         countEl.textContent = `※目前報名數：${currentCount} 人 (限定 20 人)`;
       }
 
-      // 4. 防呆處理：額滿時提醒
+      // 4. 防呆處理：截止或額滿時提醒
       const submitBtn = document.getElementById('submit-volunteer-btn');
       const submitText = document.getElementById('submit-btn-text');
       if (submitBtn && submitText) {
-        if (currentCount >= MAX_VOLUNTEER_QUOTA) {
+        if (closedByTime) {
+          submitText.textContent = '報名已截止 (若有其它問題請洽活動承辦人員)';
+          submitBtn.className = 'w-full py-4 px-space-lg rounded-full bg-surface-container-highest text-on-surface-variant font-headline-sm text-headline-sm tracking-wide shadow-sm flex items-center justify-center gap-space-sm transition-all duration-200 font-bold cursor-not-allowed';
+        } else if (currentCount >= MAX_VOLUNTEER_QUOTA) {
           submitText.textContent = '立即登記候補志工名額 (滿額排隊遞補)';
         } else {
           submitText.textContent = '立即送出志工報名表';
@@ -1055,6 +1072,12 @@
     // Submit handler
     async function handleVolunteerSubmit(e) {
       e.preventDefault();
+
+      // 0. 審查：是否已停止報名 (時間截止)
+      if (isVolunteerClosed()) {
+        toggleModal('modal-closed-notice');
+        return;
+      }
 
       const studentName = document.getElementById('vol-student-name').value.trim();
       const schoolClass = document.getElementById('vol-school-class').value.trim();
